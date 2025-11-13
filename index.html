@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>유튜브 분석기 PWA</title>
+
+<!-- manifest.json 연결 -->
+<link rel="manifest" href="manifest.json" />
+<meta name="theme-color" content="#ffffff" />
+
+<!-- PWA Service Worker 등록 -->
+<script>
+if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("service-worker.js");
+}
+</script>
+
+<!-- 라이브러리 -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.7.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
+
+<style>
+body { background:#eef2f7; font-family:'Segoe UI',sans-serif; margin:0; padding:20px; }
+.container { width:95%; margin:auto; background:white; padding:30px; border-radius:16px;
+            box-shadow:0 8px 25px rgba(0,0,0,0.08); }
+
+h1 { font-size:30px; font-weight:700; }
+
+button { padding:10px 18px; border:none; border-radius:10px; background:#3b5bdb; color:white;
+         cursor:pointer; margin-right:8px; margin-top:10px; }
+button:hover { background:#364fc7; }
+
+.level-btn { background:#adb5bd; }
+.level-btn.active { background:#4c6ef5; }
+
+input { padding:10px; border-radius:8px; border:1px solid #bbb; width:260px; }
+
+.table-view table { width:100%; border-collapse:collapse; margin-top:20px; }
+.table-view th { padding:14px; background:#edf2ff; border-bottom:2px solid #d0d7ff; cursor:pointer; }
+.table-view td { padding:12px; border-bottom:1px solid #e1e5eb; }
+
+.card-container { display:flex; flex-wrap:wrap; gap:22px; }
+.card { width:310px; background:white; padding:15px; border-radius:14px;
+        box-shadow:0 4px 14px rgba(0,0,0,0.08); }
+.card img { width:100%; border-radius:10px; }
+
+.view-red { color:#e03131; font-weight:bold; }
+.upload-date { color:#1c5cff; font-weight:bold; }
+.purple-link { color:#8b5cf6; font-weight:bold; text-decoration:none; }
+.purple-link:hover { text-decoration:underline; }
+
+.tag-box { display:inline-block; padding:4px 8px; background:#8b5cf6; color:white; border-radius:8px; margin:2px; font-size:12px; }
+.keyword-box { display:inline-block; padding:4px 8px; background:#ff922b; color:white; border-radius:8px; margin:2px; font-size:12px; }
+</style>
+
+</head>
+<body>
+
+<div class="container">
+<h1>유튜브 분석기 v10.0 PWA</h1>
+
+API Key: <input id="apiKeyInput"><button onclick="saveKey()">저장</button>
+<br><br>
+검색어: <input id="queryInput"><button onclick="searchVideos()">검색</button>
+
+<br><br>
+<b>정렬:</b>
+<button onclick="setSort('views')">조회수</button>
+<button onclick="setSort('date')">업로드 날짜</button>
+
+<br><br>
+<b>단계:</b>
+<button class="level-btn" onclick="setLevel(1)">1단계</button>
+<button class="level-btn" onclick="setLevel(2)">2단계</button>
+<button class="level-btn" onclick="setLevel(3)">3단계</button>
+<button class="level-btn" onclick="setLevel(4)">4단계</button>
+<button class="level-btn" onclick="setLevel(5)">5단계</button>
+<button class="level-btn active" onclick="setLevel(0)">전체</button>
+
+<br><br>
+<button onclick="setView('table')">테이블 보기</button>
+<button onclick="setView('card')">카드 보기</button>
+<button onclick="exportExcel()">엑셀 다운로드</button>
+<button onclick="downloadZIP()">썸네일 ZIP 다운로드</button>
+
+<div id="results" class="table-view"></div>
+</div>
+
+<script>
+/* ============================
+   유튜브 분석기 전체 기능 스크립트
+   ============================ */
+
+let API_KEY = "";
+let allData = [];
+let filtered = [];
+let sortMode = "views";
+let levelFilter = 0;
+let viewMode = "table";
+
+document.addEventListener("DOMContentLoaded", () => {
+    let k = localStorage.getItem("yt_api");
+    if(k) document.getElementById("apiKeyInput").value = k;
+});
+
+function saveKey(){
+    let key = document.getElementById("apiKeyInput").value;
+    localStorage.setItem("yt_api", key);
+}
+
+function parseDuration(iso){
+    let h = iso.match(/(\d+)H/); h = h? h[1] : 0;
+    let m = iso.match(/(\d+)M/); m = m? m[1] : 0;
+    let s = iso.match(/(\d+)S/); s = s? s[1] : 0;
+    let hh = h>0 ? h+":" : "";
+    let mm = (m<10 && h>0 ? "0":"")+m;
+    let ss = (s<10 ? "0":"")+s;
+    return h>0 ? hh+mm+":"+ss : mm+":"+ss;
+}
+
+function extractKeywords(title){
+    let w = title.replace(/[^가-힣0-9a-zA-Z ]/g," ").split(" ");
+    w = w.filter(x=>x.length>1);
+    return w.slice(0,3);
+}
+
+async function searchVideos(){
+    API_KEY = document.getElementById("apiKeyInput").value;
+    let q = document.getElementById("queryInput").value;
+    if(!API_KEY||!q){ alert("입력필요"); return; }
+
+    let url = `https://www.googleapis.com/youtube/v3/search?key=${API_KEY}&part=snippet&type=video&maxResults=50&q=${encodeURIComponent(q)}`;
+    let res = await fetch(url);
+    let data = await res.json();
+
+    let ids = data.items.map(x=>x.id.videoId).join(",");
+    let channelIds = [...new Set(data.items.map(x=>x.snippet.channelId))].join(",");
+
+    let statsURL = `https://www.googleapis.com/youtube/v3/videos?key=${API_KEY}&part=snippet,statistics,contentDetails&id=${ids}`;
+    let stats = await (await fetch(statsURL)).json();
+
+    let chURL = `https://www.googleapis.com/youtube/v3/channels?key=${API_KEY}&part=snippet,statistics&id=${channelIds}`;
+    let chData = await (await fetch(chURL)).json();
+
+    let channelInfo = {};
+    chData.items.forEach(c=>{
+        channelInfo[c.id]={
+            title: c.snippet.title,
+            created: c.snippet.publishedAt,
+            subs: Number(c.statistics.subscriberCount||0),
+            videos: Number(c.statistics.videoCount||0),
+            url: "https://www.youtube.com/channel/"+c.id
+        };
+    });
+
+    allData = stats.items.map(v=>{
+        let views = Number(v.statistics.viewCount||0);
+        let ratio = views/30000;
+        let level = ratio>=5?5: ratio>=3?4: ratio>=1?3: ratio>=0.5?2:1;
+
+        return {
+            id:v.id,
+            title:v.snippet.title,
+            thumb:v.snippet.thumbnails.high.url,
+            channel:v.snippet.channelTitle,
+            channelId:v.snippet.channelId,
+            upload:v.snippet.publishedAt,
+            views,
+            likes:Number(v.statistics.likeCount||0),
+            duration:parseDuration(v.contentDetails.duration),
+            tags:(v.snippet.tags||[]).slice(0,6),
+            keywords:extractKeywords(v.snippet.title),
+            level,
+            ch:channelInfo[v.snippet.channelId]
+        };
+    });
+
+    applyFilter();
+}
+
+function setSort(m){ sortMode=m; applyFilter(); }
+function setLevel(l){ levelFilter=l; document.querySelectorAll(".level-btn").forEach(x=>x.classList.remove("active")); event.target.classList.add("active"); applyFilter(); }
+function setView(v){ viewMode=v; applyFilter(); }
+
+function applyFilter(){
+    filtered = allData.filter(v=> levelFilter===0 || v.level===levelFilter);
+
+    if(sortMode==="views") filtered.sort((a,b)=>b.views - a.views);
+    if(sortMode==="date") filtered.sort((a,b)=> new Date(b.upload)-new Date(a.upload));
+
+    render();
+}
+
+function render(){
+    let box = document.getElementById("results");
+
+    if(viewMode==="table"){
+        box.className="table-view";
+        let html = "<table><tr>"+
+            "<th>썸네일</th><th>제목</th><th>채널</th><th>조회수</th>"+
+            "<th>좋아요</th><th>단계</th><th>재생시간</th><th>업로드</th>"+
+            "<th>태그</th><th>키워드</th><th>구독자</th><th>전체영상</th>"+
+            "</tr>";
+
+        filtered.forEach(v=>{
+            html+=`<tr>
+                <td><img src="${v.thumb}" width="120"></td>
+                <td>${v.title}</td>
+                <td><a class="purple-link" target="_blank" href="${v.ch.url}">${v.channel}</a></td>
+                <td class="view-red">${v.views.toLocaleString()}</td>
+                <td>${v.likes.toLocaleString()}</td>
+                <td>${v.level}단계</td>
+                <td>${v.duration}</td>
+                <td class="upload-date">${v.upload}</td>
+                <td>${v.tags.map(t=>"<span class='tag-box'>"+t+"</span>").join("")}</td>
+                <td>${v.keywords.map(t=>"<span class='keyword-box'>"+t+"</span>").join("")}</td>
+                <td>${v.ch.subs.toLocaleString()}</td>
+                <td>${v.ch.videos.toLocaleString()}</td>
+            </tr>`;
+        });
+
+        html+="</table>";
+        box.innerHTML = html;
+
+    } else {
+        box.className="card-view";
+        let html = `<div class="card-container">`;
+
+        filtered.forEach(v=>{
+            html+=`
+            <div class="card">
+                <img src="${v.thumb}">
+                <h3>${v.title}</h3>
+                <p class="view-red">조회수: ${v.views.toLocaleString()}</p>
+                <p>좋아요: ${v.likes.toLocaleString()}</p>
+                <p>재생시간: ${v.duration}</p>
+                <p><b>단계:</b> ${v.level}단계</p>
+                <p><b>업로드:</b> <span class="upload-date">${v.upload}</span></p>
+
+                <p><b>태그:</b><br>${v.tags.map(t=>"<span class='tag-box'>"+t+"</span>").join("")}</p>
+
+                <p><b>키워드:</b><br>${v.keywords.map(t=>"<span class='keyword-box'>"+t+"</span>").join("")}</p>
+
+                <p><b>구독자:</b> ${v.ch.subs.toLocaleString()}</p>
+                <p><b>전체 영상:</b> ${v.ch.videos.toLocaleString()}</p>
+
+                <p><a class="purple-link" href="${v.ch.url}" target="_blank">채널 바로가기</a></p>
+            </div>`;
+        });
+
+        html += "</div>";
+        box.innerHTML=html;
+    }
+}
+
+function exportExcel(){
+    let rows = filtered.map(v=>({
+        제목:v.title,
+        채널:v.channel,
+        조회수:v.views,
+        좋아요:v.likes,
+        단계:v.level,
+        재생시간:v.duration,
+        업로드:v.upload,
+        구독자:v.ch.subs,
+        전체영상:v.ch.videos
+    }));
+    let ws = XLSX.utils.json_to_sheet(rows);
+    let wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Data");
+    XLSX.writeFile(wb, "youtube_data.xlsx");
+}
+
+async function downloadZIP(){
+    let zip = new JSZip();
+    let f = zip.folder("thumbnails");
+    for(const v of filtered){
+        let b = await fetch(v.thumb).then(r=>r.blob());
+        let name = v.title.replace(/[\\/:*?"<>|]/g,"_");
+        f.file(name+".jpg", b);
+    }
+    let out = await zip.generateAsync({type:"blob"});
+    saveAs(out, "thumbnails.zip");
+}
+</script>
+
+</body>
+</html>
